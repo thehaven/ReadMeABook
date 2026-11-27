@@ -115,9 +115,11 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
         logger.info(`Group ${i + 1} returned ${groupResults.length} results`);
         allResults.push(...groupResults);
       } catch (error) {
-        const groupErrorMessage = error instanceof Error ? error.message : 'Unknown error';
+        const groupErrorMessage = error instanceof Error && error.message ? error.message : 'Unknown error';
         erroredGroups++;
-        firstGroupErrorMessage ??= groupErrorMessage;
+        if (!firstGroupErrorMessage) {
+          firstGroupErrorMessage = groupErrorMessage;
+        }
         logger.error(`Group ${i + 1} search failed: ${groupErrorMessage}`);
         // Continue with other groups even if one fails
       }
@@ -135,12 +137,15 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
       //   1. the blocklist removed everything Prowlarr returned,
       //   2. one or more group searches threw (Prowlarr unreachable, auth rejected, timeout),
       //   3. the indexers genuinely returned zero hits.
-      // Blocklist precedence is unchanged; infrastructure failure outranks the
-      // generic zero-hit message so ops can tell outage apart from an unfound title.
+      // Blocklist precedence is unchanged, but the outage counts are appended to it
+      // so a partial outage is never lost when the blocklist branch wins.
       const allBlocked = blockedCount > 0 && preBlocklistCount > 0;
       const infrastructureFailure = erroredGroups > 0;
+      const outageSuffix = infrastructureFailure
+        ? ` (${erroredGroups}/${groups.length} groups also errored: ${firstGroupErrorMessage})`
+        : '';
       const errorMessage = allBlocked
-        ? `No usable releases — ${preBlocklistCount} candidates tried, all blocked`
+        ? `No usable releases — ${preBlocklistCount} candidates tried, all blocked${outageSuffix}`
         : infrastructureFailure
           ? `Prowlarr search failed (${erroredGroups}/${groups.length} groups errored): ${firstGroupErrorMessage}. Will retry automatically.`
           : 'No torrents/nzbs found. Will retry automatically.';
@@ -298,6 +303,18 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
     logger.info(`========================================================`);
     logger.info(`Selected best result: ${bestResult.title} (final score: ${bestResult.finalScore.toFixed(1)})`);
 
+    // A usable release has been found: clear the error state left by earlier
+    // failed passes (outage messages, "no results" notices) so Request.errorMessage
+    // only ever describes the current state. Same convention as
+    // scan-plex.processor.ts / find-missing-ebooks.processor.ts.
+    await prisma.request.update({
+      where: { id: requestId },
+      data: {
+        errorMessage: null,
+        updatedAt: new Date(),
+      },
+    });
+
     // Trigger download job with best result
     const jobQueue = getJobQueueService();
     await jobQueue.addDownloadJob(requestId, {
@@ -315,7 +332,7 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
         title: bestResult.title,
         score: bestResult.score,
         seeders: bestResult.seeders || 0,
-        format: bestResult.format,
+        format: bestResult.format ?? 'OTHER',
       },
     };
   } catch (error) {

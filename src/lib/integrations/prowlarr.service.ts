@@ -76,6 +76,16 @@ interface ProwlarrSearchResult {
 
 const PROWLARR_TIMEOUT = 120000; // 2 minutes (120s) timeout for Prowlarr API queries
 
+/**
+ * Extracts a human-readable message from an unknown throw reason.
+ * Empty Error messages (and non-Error throws) fall back to 'Unknown error' so a
+ * persisted request message can never be blank — a blank message is
+ * indistinguishable from "nothing happened".
+ */
+function describeError(error: unknown): string {
+  return error instanceof Error && error.message ? error.message : 'Unknown error';
+}
+
 export class ProwlarrService {
   private client: AxiosInstance;
   private baseUrl: string;
@@ -237,19 +247,47 @@ export class ProwlarrService {
 
     logger.info(`Searching concurrently with ${queries.length} query variations`, { queries });
 
-    const searchPromises = queries.map(async (query) => {
-      try {
+    // A failed query is NOT the same as a query that legitimately returned nothing.
+    // Swallowing every error here (the pre-fix behaviour) made an unreachable
+    // Prowlarr indistinguishable from "no such audiobook exists", which hid a
+    // three-day outage behind "No torrents/nzbs found" for every request.
+    // Tolerance is kept where it belongs: a partial failure still returns the
+    // results of the variations that did answer (see commit 542de5e).
+    const settledResults = await Promise.allSettled(
+      queries.map(async (query) => {
         const results = await this.search(query, filters);
         logger.info(`Query "${query}" returned ${results.length} results`);
         return results;
-      } catch (error) {
-        logger.error(`Query "${query}" failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
-        return [];
+      })
+    );
+
+    settledResults.forEach((result, index) => {
+      if (result.status === 'rejected') {
+        logger.error(`Query "${queries[index]}" failed: ${describeError(result.reason)}`);
       }
     });
 
-    const queryResults = await Promise.all(searchPromises);
-    const allResults: TorrentResult[] = queryResults.flat();
+    const failedQueries = settledResults.filter((result) => result.status === 'rejected');
+
+    if (failedQueries.length === queries.length) {
+      // Nothing could be asked of the indexer backend — surface it as a failure.
+      throw new Error(
+        `All ${queries.length} search queries failed: ${describeError(
+          (failedQueries[0] as PromiseRejectedResult).reason
+        )}`
+      );
+    }
+
+    if (failedQueries.length > 0) {
+      logger.warn(
+        `${failedQueries.length}/${queries.length} search query variation(s) failed; ` +
+          `returning results from the ${queries.length - failedQueries.length} that succeeded`
+      );
+    }
+
+    const allResults = settledResults.flatMap((result) =>
+      result.status === 'fulfilled' ? result.value : []
+    );
 
     const deduplicated = this.deduplicateResults(allResults);
     logger.info(`Multi-query search: ${allResults.length} total → ${deduplicated.length} after dedup (${allResults.length - deduplicated.length} duplicates removed)`);

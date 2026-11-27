@@ -16,6 +16,11 @@ const configMock = vi.hoisted(() => ({
 }));
 const jobQueueMock = createJobQueueMock();
 const prowlarrMock = vi.hoisted(() => ({ search: vi.fn(), searchWithVariations: vi.fn() }));
+// Escape hatch so a test can hand the processor a REAL ProwlarrService instance
+// (pointed at a dead port) instead of a stubbed method. That is what proves the
+// 'Prowlarr search failed (N/M groups errored)' branch is reachable in production:
+// the processor only ever catches what the real service actually throws.
+const prowlarrRef = vi.hoisted(() => ({ current: null as unknown }));
 
 vi.mock('@/lib/db', () => ({
   prisma: prismaMock,
@@ -30,7 +35,7 @@ vi.mock('@/lib/services/job-queue.service', () => ({
 }));
 
 vi.mock('@/lib/integrations/prowlarr.service', () => ({
-  getProwlarrService: () => prowlarrMock,
+  getProwlarrService: async () => prowlarrRef.current ?? prowlarrMock,
 }));
 
 vi.mock('@/lib/integrations/audible.service', () => ({
@@ -40,6 +45,7 @@ vi.mock('@/lib/integrations/audible.service', () => ({
 describe('processSearchIndexers', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    prowlarrRef.current = null;
     configMock.getAudibleRegion.mockResolvedValue('us');
     // Default to empty blocklist so the filter is a no-op unless a test overrides.
     prismaMock.blockedRelease.findMany.mockResolvedValue([]);
@@ -417,7 +423,11 @@ describe('processSearchIndexers', () => {
     });
 
     expect(result.success).toBe(false);
-    expect(result.message).toBe('No usable releases — 1 candidates tried, all blocked');
+    // Blocklist branch keeps precedence, but the outage counts are appended so a
+    // partial infrastructure failure is never lost behind the blocklist message.
+    expect(result.message).toBe(
+      'No usable releases — 1 candidates tried, all blocked (1/2 groups also errored: connect ECONNREFUSED 127.0.0.1:9696)'
+    );
     expect(result.message).not.toContain('Prowlarr search failed');
   });
 
@@ -464,6 +474,106 @@ describe('processSearchIndexers', () => {
       expect.objectContaining({ id: 'a-partial' }),
       expect.objectContaining({ title: 'Book - Author' })
     );
+    // Success clears the stale error state left by the errored group / earlier passes.
+    expect(prismaMock.request.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { id: 'req-partial-failure' },
+        data: expect.objectContaining({ errorMessage: null }),
+      })
+    );
+  });
+
+  it('reports "Unknown error" when a group throws a non-Error value', async () => {
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10, categories: [3030] }]);
+      }
+      return null;
+    });
+    // A thrown non-Error (string) must not produce a blank or "[object Object]" message.
+    prowlarrMock.searchWithVariations.mockRejectedValue('connect ECONNREFUSED 127.0.0.1:9696');
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+    const result = await processSearchIndexers({
+      requestId: 'req-non-error',
+      audiobook: { id: 'a-non-error', title: 'Book', author: 'Author' },
+      jobId: 'job-non-error',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe(
+      'Prowlarr search failed (1/1 groups errored): Unknown error. Will retry automatically.'
+    );
+  });
+
+  it('reports the first group error and the full errored/total count', async () => {
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([
+          { id: 1, name: 'Indexer One', protocol: 'torrent', priority: 10, audiobookCategories: [3030] },
+          { id: 2, name: 'Indexer Two', protocol: 'usenet', priority: 10, audiobookCategories: [3030, 3010] },
+        ]);
+      }
+      return null;
+    });
+    prowlarrMock.searchWithVariations
+      .mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:9696'))
+      .mockRejectedValueOnce(new Error('Prowlarr request timed out after 120000ms'));
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+    const result = await processSearchIndexers({
+      requestId: 'req-first-error',
+      audiobook: { id: 'a-first-error', title: 'Book', author: 'Author' },
+      jobId: 'job-first-error',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe(
+      'Prowlarr search failed (2/2 groups errored): connect ECONNREFUSED 127.0.0.1:9696. Will retry automatically.'
+    );
+  });
+
+  it('surfaces a dead Prowlarr end-to-end through the real ProwlarrService', async () => {
+    // Contract test: no stubbed search method. The processor receives a REAL
+    // ProwlarrService pointed at a closed local port, so the outage path below is
+    // the same code path production takes when Prowlarr is unreachable.
+    const prowlarrModule = await vi.importActual<typeof import('@/lib/integrations/prowlarr.service')>(
+      '@/lib/integrations/prowlarr.service'
+    );
+    prowlarrRef.current = new prowlarrModule.ProwlarrService('http://127.0.0.1:9', 'test-api-key');
+
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10, categories: [3030] }]);
+      }
+      return null;
+    });
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+    const result = await processSearchIndexers({
+      requestId: 'req-e2e-dead-prowlarr',
+      audiobook: { id: 'a-e2e', title: 'Book', author: 'Author' },
+      jobId: 'job-e2e',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.message).toContain('Prowlarr search failed (1/1 groups errored)');
+    expect(result.message).toContain('All 2 search queries failed');
+    expect(result.message).toContain('ECONNREFUSED');
+    expect(result.message).not.toContain('No torrents/nzbs found');
+
+    expect(prismaMock.request.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: 'awaiting_search',
+          errorMessage: expect.stringContaining('Prowlarr search failed (1/1 groups errored)'),
+        }),
+      })
+    );
+    expect(jobQueueMock.addDownloadJob).not.toHaveBeenCalled();
   });
 });
 
