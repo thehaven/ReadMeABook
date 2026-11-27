@@ -8,7 +8,12 @@ import { createPrismaMock } from '../helpers/prisma';
 import { createJobQueueMock } from '../helpers/job-queue';
 
 const prismaMock = createPrismaMock();
-const configMock = vi.hoisted(() => ({ get: vi.fn(), getAudibleRegion: vi.fn().mockResolvedValue('us') }));
+const configMock = vi.hoisted(() => ({
+  get: vi.fn(),
+  getAudibleRegion: vi.fn().mockResolvedValue('us'),
+  getPreferredLanguage: vi.fn().mockResolvedValue('en'),
+  getLanguagePenaltyScore: vi.fn().mockResolvedValue(0),
+}));
 const jobQueueMock = createJobQueueMock();
 const prowlarrMock = vi.hoisted(() => ({ search: vi.fn(), searchWithVariations: vi.fn() }));
 
@@ -297,6 +302,168 @@ describe('processSearchIndexers', () => {
       })
     );
     expect(jobQueueMock.addDownloadJob).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes an unreachable Prowlarr from a genuine zero-hit search', async () => {
+    // Two indexer category sets => two search groups, both of which fail with a
+    // connection error (the 3-day outage scenario this fix addresses).
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([
+          { id: 1, name: 'Indexer One', protocol: 'torrent', priority: 10, audiobookCategories: [3030] },
+          { id: 2, name: 'Indexer Two', protocol: 'usenet', priority: 10, audiobookCategories: [3030, 3010] },
+        ]);
+      }
+      if (key === 'indexer_flag_config') return JSON.stringify([]);
+      return null;
+    });
+
+    prowlarrMock.searchWithVariations.mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:9696'));
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+    const result = await processSearchIndexers({
+      requestId: 'req-backend-down',
+      audiobook: { id: 'a-down', title: 'Book', author: 'Author' },
+      jobId: 'job-down',
+    });
+
+    // Retry scheduling is unaffected: still awaiting_search + success:false.
+    expect(result.success).toBe(false);
+    expect(result.requestId).toBe('req-backend-down');
+    expect(result.message).toContain('Prowlarr search failed');
+    expect(result.message).not.toContain('No torrents/nzbs found');
+
+    expect(prismaMock.request.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: 'awaiting_search',
+          errorMessage:
+            'Prowlarr search failed (2/2 groups errored): connect ECONNREFUSED 127.0.0.1:9696. Will retry automatically.',
+        }),
+      })
+    );
+    expect(jobQueueMock.addDownloadJob).not.toHaveBeenCalled();
+  });
+
+  it('keeps the "No torrents/nzbs found" message when searches succeed but return nothing', async () => {
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10, categories: [3030] }]);
+      }
+      return null;
+    });
+    prowlarrMock.searchWithVariations.mockResolvedValue([]);
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+    const result = await processSearchIndexers({
+      requestId: 'req-zero-hits',
+      audiobook: { id: 'a-zero', title: 'Book', author: 'Author' },
+      jobId: 'job-zero',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe('No torrents/nzbs found, queued for re-search');
+    expect(prismaMock.request.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: 'awaiting_search',
+          errorMessage: 'No torrents/nzbs found. Will retry automatically.',
+        }),
+      })
+    );
+  });
+
+  it('keeps blocklist-exhaustion message precedence when a group also errors', async () => {
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([
+          { id: 1, name: 'Indexer One', protocol: 'torrent', priority: 10, audiobookCategories: [3030] },
+          { id: 2, name: 'Indexer Two', protocol: 'usenet', priority: 10, audiobookCategories: [3030, 3010] },
+        ]);
+      }
+      if (key === 'indexer_flag_config') return JSON.stringify([]);
+      return null;
+    });
+
+    // First group returns a single candidate that is blocklisted; second group errors.
+    prowlarrMock.searchWithVariations
+      .mockResolvedValueOnce([
+        {
+          indexer: 'Indexer One',
+          indexerId: 1,
+          title: 'Bad Release One',
+          size: 50 * 1024 * 1024,
+          seeders: 10,
+          publishDate: new Date(),
+          downloadUrl: 'magnet:?xt=urn:btih:1',
+          guid: 'g1',
+          format: 'M4B',
+        },
+      ])
+      .mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:9696'));
+
+    prismaMock.blockedRelease.findMany.mockResolvedValue([
+      { id: 'b1', releaseKey: 'bad release one', releaseHash: null },
+    ]);
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+    const result = await processSearchIndexers({
+      requestId: 'req-blocked-and-errored',
+      audiobook: { id: 'a-blocked-errored', title: 'Bad Release', author: 'Author' },
+      jobId: 'job-blocked-errored',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe('No usable releases — 1 candidates tried, all blocked');
+    expect(result.message).not.toContain('Prowlarr search failed');
+  });
+
+  it('still selects a result when only some groups error (retry path unaffected)', async () => {
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([
+          { id: 1, name: 'Indexer One', protocol: 'torrent', priority: 10, audiobookCategories: [3030] },
+          { id: 2, name: 'Indexer Two', protocol: 'usenet', priority: 10, audiobookCategories: [3030, 3010] },
+        ]);
+      }
+      if (key === 'indexer_flag_config') return JSON.stringify([]);
+      return null;
+    });
+
+    prowlarrMock.searchWithVariations
+      .mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:9696'))
+      .mockResolvedValueOnce([
+        {
+          indexer: 'Indexer Two',
+          indexerId: 2,
+          title: 'Book - Author',
+          size: 50 * 1024 * 1024,
+          seeders: 10,
+          publishDate: new Date(),
+          downloadUrl: 'magnet:?xt=urn:btih:abc',
+          guid: 'guid-partial',
+          format: 'M4B',
+        },
+      ]);
+
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+    const result = await processSearchIndexers({
+      requestId: 'req-partial-failure',
+      audiobook: { id: 'a-partial', title: 'Book', author: 'Author' },
+      jobId: 'job-partial',
+    });
+
+    expect(result.success).toBe(true);
+    expect(jobQueueMock.addDownloadJob).toHaveBeenCalledWith(
+      'req-partial-failure',
+      expect.objectContaining({ id: 'a-partial' }),
+      expect.objectContaining({ title: 'Book - Author' })
+    );
   });
 });
 

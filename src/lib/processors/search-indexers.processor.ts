@@ -17,7 +17,7 @@ import type { AudibleRegion } from '../types/audible';
  * Process search indexers job
  * Searches configured indexers for audiobook torrents
  */
-export async function processSearchIndexers(payload: SearchIndexersPayload): Promise<any> {
+export async function processSearchIndexers(payload: SearchIndexersPayload): Promise<{ success: boolean; message: string; requestId: string; resultsCount?: number; selectedTorrent?: { title: string; score: number; seeders: number; format: string; }; }> {
   const { requestId, audiobook, jobId } = payload;
 
   const logger = RMABLogger.forJob(jobId, 'SearchIndexers');
@@ -94,6 +94,12 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
     // Search Prowlarr for each group and combine results
     const allResults = [];
 
+    // Per-group search exceptions must be counted so an unreachable Prowlarr is
+    // never reported as a genuine zero-hit search (a 3-day ECONNREFUSED outage was
+    // masked as "No torrents/nzbs found" because both outcomes looked identical).
+    let erroredGroups = 0;
+    let firstGroupErrorMessage: string | undefined;
+
     for (let i = 0; i < groups.length; i++) {
       const group = groups[i];
       logger.info(`Searching group ${i + 1}/${groups.length}: ${getGroupDescription(group)}`);
@@ -109,7 +115,10 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
         logger.info(`Group ${i + 1} returned ${groupResults.length} results`);
         allResults.push(...groupResults);
       } catch (error) {
-        logger.error(`Group ${i + 1} search failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        const groupErrorMessage = error instanceof Error ? error.message : 'Unknown error';
+        erroredGroups++;
+        firstGroupErrorMessage ??= groupErrorMessage;
+        logger.error(`Group ${i + 1} search failed: ${groupErrorMessage}`);
         // Continue with other groups even if one fails
       }
     }
@@ -122,13 +131,19 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
     logger.info(`Found ${searchResults.length} total results from ${groups.length} group${groups.length > 1 ? 's' : ''}${blockedCount > 0 ? ` (${blockedCount} blocked)` : ''}`);
 
     if (searchResults.length === 0) {
-      // No usable results — either Prowlarr returned nothing, or the blocklist
-      // removed everything it returned. Surface a blocklist-specific message in
-      // the latter case so admins know to unblock (or accept it as terminal).
+      // No usable results — three distinct causes must stay distinguishable:
+      //   1. the blocklist removed everything Prowlarr returned,
+      //   2. one or more group searches threw (Prowlarr unreachable, auth rejected, timeout),
+      //   3. the indexers genuinely returned zero hits.
+      // Blocklist precedence is unchanged; infrastructure failure outranks the
+      // generic zero-hit message so ops can tell outage apart from an unfound title.
       const allBlocked = blockedCount > 0 && preBlocklistCount > 0;
+      const infrastructureFailure = erroredGroups > 0;
       const errorMessage = allBlocked
         ? `No usable releases — ${preBlocklistCount} candidates tried, all blocked`
-        : 'No torrents/nzbs found. Will retry automatically.';
+        : infrastructureFailure
+          ? `Prowlarr search failed (${erroredGroups}/${groups.length} groups errored): ${firstGroupErrorMessage}. Will retry automatically.`
+          : 'No torrents/nzbs found. Will retry automatically.';
 
       logger.warn(`${errorMessage} for request ${requestId}, marking as awaiting_search`);
 
@@ -144,7 +159,9 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
 
       return {
         success: false,
-        message: allBlocked ? errorMessage : 'No torrents/nzbs found, queued for re-search',
+        message: allBlocked || infrastructureFailure
+          ? errorMessage
+          : 'No torrents/nzbs found, queued for re-search',
         requestId,
       };
     }
