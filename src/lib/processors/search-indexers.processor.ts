@@ -7,7 +7,7 @@ import { SearchIndexersPayload, getJobQueueService } from '../services/job-queue
 import { prisma } from '../db';
 import { getProwlarrService } from '../integrations/prowlarr.service';
 import { getRankingAlgorithm } from '../utils/ranking-algorithm';
-import { groupIndexersByCategories, getGroupDescription } from '../utils/indexer-grouping';
+import { groupIndexersByCategories, getGroupDescription, type IndexerConfig } from '../utils/indexer-grouping';
 import { RMABLogger } from '../utils/logger';
 import { getLanguageForRegion } from '../constants/language-config';
 import { filterBlockedResults } from '../utils/filter-blocked-results';
@@ -59,7 +59,7 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
 
     // Build indexer priorities map (indexerId -> priority 1-25, default 10)
     const indexerPriorities = new Map<number, number>(
-      indexersConfig.map((indexer: any) => [indexer.id, indexer.priority ?? 10])
+      indexersConfig.map((indexer: IndexerConfig) => [indexer.id, indexer.priority ?? 10] as [number, number])
     );
 
     // Get flag configurations

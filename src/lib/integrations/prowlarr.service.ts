@@ -38,7 +38,7 @@ export interface Indexer {
   };
   fields?: Array<{
     name: string;
-    value: any;
+    value?: string | number | boolean | null;
   }>;
 }
 
@@ -71,7 +71,7 @@ interface ProwlarrSearchResult {
   uploadVolumeFactor?: number;
   indexerFlags?: string[] | number[];  // Can be string names or numeric IDs
   protocol?: string;  // 'torrent' or 'usenet' - provided by Prowlarr API
-  [key: string]: any;  // Allow any additional fields from Prowlarr API
+  [key: string]: unknown;  // Allow any additional fields from Prowlarr API
 }
 
 const PROWLARR_TIMEOUT = 120000; // 2 minutes (120s) timeout for Prowlarr API queries
@@ -147,7 +147,7 @@ export class ProwlarrService {
         categoriesToSearch = [this.defaultCategory];
       }
 
-      const params: Record<string, any> = {
+      const params: Record<string, unknown> = {
         query,
         type: 'search',
         limit: 100, // Maximum results to return from Prowlarr
@@ -169,7 +169,7 @@ export class ProwlarrService {
         logger.info(` First raw result - protocol: "${firstResult.protocol}", indexer: "${firstResult.indexer}", title: "${firstResult.title?.substring(0, 50)}..."`);
 
         // Check protocol distribution in raw results
-        const rawProtocols = response.data.reduce((acc: Record<string, number>, r: any) => {
+        const rawProtocols = response.data.reduce((acc: Record<string, number>, r: { protocol?: string }) => {
           const proto = r.protocol || 'missing';
           acc[proto] = (acc[proto] || 0) + 1;
           return acc;
@@ -396,7 +396,7 @@ export class ProwlarrService {
           // Extract torznab attributes
           const attrs = Array.isArray(item['torznab:attr']) ? item['torznab:attr'] : [item['torznab:attr']];
           const getAttr = (name: string) => {
-            const attr = attrs.find((a: any) => a?.['@_name'] === name);
+            const attr = attrs.find((a) => a?.['@_name'] === name);
             return attr?.['@_value'];
           };
 
@@ -626,7 +626,7 @@ export class ProwlarrService {
     for (const fieldName of possibleFlagFields) {
       const fieldValue = result[fieldName];
       if (fieldValue && Array.isArray(fieldValue)) {
-        fieldValue.forEach((flag: any) => {
+        fieldValue.forEach((flag: unknown) => {
           if (typeof flag === 'string' && flag.trim() && !flags.includes(flag.trim())) {
             flags.push(flag.trim());
           }
