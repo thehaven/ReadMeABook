@@ -7,7 +7,12 @@ import { SearchIndexersPayload, getJobQueueService } from '../services/job-queue
 import { prisma } from '../db';
 import { getProwlarrService } from '../integrations/prowlarr.service';
 import { getRankingAlgorithm } from '../utils/ranking-algorithm';
-import { groupIndexersByCategories, getGroupDescription, type IndexerConfig } from '../utils/indexer-grouping';
+import { type IndexerConfig } from '../utils/indexer-grouping';
+import {
+  describeSearchDegradation,
+  describeSearchFailure,
+  runGroupedSearch,
+} from '../services/grouped-search.service';
 import { describeError } from '../utils/error-message';
 import { classifySearchFailure } from '../utils/search-error-classification';
 import { RMABLogger } from '../utils/logger';
@@ -68,22 +73,6 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
     const flagConfigStr = await configService.get('indexer_flag_config');
     const flagConfigs = flagConfigStr ? JSON.parse(flagConfigStr) : [];
 
-    // Group indexers by their category configuration
-    // This minimizes API calls while ensuring each indexer only searches its configured categories
-    const { groups, skippedIndexers } = groupIndexersByCategories(indexersConfig);
-
-    if (skippedIndexers.length > 0) {
-      const skippedNames = skippedIndexers.map(idx => idx.name).join(', ');
-      logger.info(`Skipping ${skippedIndexers.length} indexer(s) with no audiobook categories: ${skippedNames}`);
-    }
-
-    logger.info(`Searching ${indexersConfig.length - skippedIndexers.length} enabled indexers in ${groups.length} group${groups.length > 1 ? 's' : ''}`);
-
-    // Log each group for transparency
-    groups.forEach((group, index) => {
-      logger.info(`Group ${index + 1}: ${getGroupDescription(group)}`);
-    });
-
     // Get Prowlarr service
     const prowlarr = await getProwlarrService();
 
@@ -93,63 +82,55 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
       logger.info(`Searching for: "${audiobook.title}" by "${audiobook.author}"`);
     }
 
-    // Search Prowlarr for each group and combine results
-    const allResults = [];
-
-    // Per-group search exceptions must be counted so an unreachable Prowlarr is
-    // never reported as a genuine zero-hit search (a 3-day ECONNREFUSED outage was
-    // masked as "No torrents/nzbs found" because both outcomes looked identical).
-    let erroredGroups = 0;
-    let firstGroupErrorMessage: string | undefined;
-
-    for (let i = 0; i < groups.length; i++) {
-      const group = groups[i];
-      logger.info(`Searching group ${i + 1}/${groups.length}: ${getGroupDescription(group)}`);
-
-      try {
-        const groupResults = await prowlarr.searchWithVariations(effectiveSearchTitle, audiobook.author, {
-          categories: group.categories,
-          indexerIds: group.indexerIds,
-          minSeeders: 1, // Only torrents with at least 1 seeder
-          maxResults: 100, // Limit per group
-        });
-
-        logger.info(`Group ${i + 1} returned ${groupResults.length} results`);
-        allResults.push(...groupResults);
-      } catch (error) {
-        const groupErrorMessage = error instanceof Error && error.message ? error.message : 'Unknown error';
-        erroredGroups++;
-        if (!firstGroupErrorMessage) {
-          firstGroupErrorMessage = groupErrorMessage;
-        }
-        logger.error(`Group ${i + 1} search failed: ${groupErrorMessage}`);
-        // Continue with other groups even if one fails
+    // Search every indexer group and combine results.
+    // Grouping, per-group tolerance and failure accounting all live in
+    // runGroupedSearch so the processor and the interactive HTTP routes cannot
+    // drift apart again (a 3-day ECONNREFUSED outage was once masked as
+    // "No torrents/nzbs found" because both outcomes looked identical).
+    const searchOutcome = await runGroupedSearch(
+      prowlarr,
+      effectiveSearchTitle,
+      audiobook.author,
+      indexersConfig,
+      {
+        minSeeders: 1, // Only torrents with at least 1 seeder
+        maxResults: 100, // Limit per group
+        groupLogLevel: 'info',
+        logger,
+        logContext: { requestId },
       }
-    }
+    );
+
+    const allResults = searchOutcome.results;
+    // A search that partially failed still produced candidates, but the outcome
+    // is degraded and admins must be able to see that.
+    const degradation = describeSearchDegradation(searchOutcome);
 
     const preBlocklistCount = allResults.length;
     const { kept: searchResults, blockedCount } = await filterBlockedResults(requestId, allResults);
     if (blockedCount > 0) {
       logger.debug(`Filtered out ${blockedCount} blocklisted release(s) before ranking`);
     }
-    logger.info(`Found ${searchResults.length} total results from ${groups.length} group${groups.length > 1 ? 's' : ''}${blockedCount > 0 ? ` (${blockedCount} blocked)` : ''}`);
+    logger.info(`Found ${searchResults.length} total results from ${searchOutcome.totalGroups} group${searchOutcome.totalGroups > 1 ? 's' : ''}${blockedCount > 0 ? ` (${blockedCount} blocked)` : ''}`);
 
     if (searchResults.length === 0) {
-      // No usable results — three distinct causes must stay distinguishable:
+      // No usable results — four distinct causes must stay distinguishable:
       //   1. the blocklist removed everything Prowlarr returned,
       //   2. one or more group searches threw (Prowlarr unreachable, auth rejected, timeout),
-      //   3. the indexers genuinely returned zero hits.
+      //   3. some query variations failed while the survivors returned nothing (degraded),
+      //   4. the indexers genuinely returned zero hits.
       // Blocklist precedence is unchanged, but the outage counts are appended to it
       // so a partial outage is never lost when the blocklist branch wins.
+      const failure = describeSearchFailure(searchOutcome);
       const allBlocked = blockedCount > 0 && preBlocklistCount > 0;
-      const infrastructureFailure = erroredGroups > 0;
+      const infrastructureFailure = searchOutcome.erroredGroups > 0;
       const outageSuffix = infrastructureFailure
-        ? ` (${erroredGroups}/${groups.length} groups also errored: ${firstGroupErrorMessage})`
+        ? ` (${searchOutcome.erroredGroups}/${searchOutcome.totalGroups} groups also errored: ${searchOutcome.firstErrorMessage})`
         : '';
       const errorMessage = allBlocked
         ? `No usable releases — ${preBlocklistCount} candidates tried, all blocked${outageSuffix}`
-        : infrastructureFailure
-          ? `Prowlarr search failed (${erroredGroups}/${groups.length} groups errored): ${firstGroupErrorMessage}. Will retry automatically.`
+        : failure
+          ? `${failure}. Will retry automatically.`
           : 'No torrents/nzbs found. Will retry automatically.';
 
       logger.warn(`${errorMessage} for request ${requestId}, marking as awaiting_search`);
@@ -166,9 +147,10 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
 
       return {
         success: false,
-        message: allBlocked || infrastructureFailure
-          ? errorMessage
-          : 'No torrents/nzbs found, queued for re-search',
+        message:
+          allBlocked || failure
+            ? errorMessage
+            : 'No torrents/nzbs found, queued for re-search',
         requestId,
       };
     }
@@ -246,11 +228,13 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
       // No quality results found - queue for re-search instead of failing
       logger.warn(`No quality matches found for request ${requestId} (all below 50/100), marking as awaiting_search`);
 
+      const noQualityMessage = `No quality matches found${degradation ? degradation.trimStart() : ''}. Will retry automatically.`;
+
       await prisma.request.update({
         where: { id: requestId },
         data: {
           status: 'awaiting_search',
-          errorMessage: 'No quality matches found. Will retry automatically.',
+          errorMessage: noQualityMessage,
           lastSearchAt: new Date(),
           updatedAt: new Date(),
         },
@@ -258,7 +242,7 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
 
       return {
         success: false,
-        message: 'No quality matches found, queued for re-search',
+        message: `No quality matches found${degradation ?? ''}, queued for re-search`,
         requestId,
       };
     }
@@ -338,7 +322,7 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
 
     return {
       success: true,
-      message: `Found ${filteredResults.length} quality matches, selected best torrent`,
+      message: `Found ${filteredResults.length} quality matches, selected best torrent${degradation ?? ''}`,
       requestId,
       resultsCount: filteredResults.length,
       selectedTorrent: {

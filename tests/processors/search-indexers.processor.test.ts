@@ -6,6 +6,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPrismaMock } from '../helpers/prisma';
 import { createJobQueueMock } from '../helpers/job-queue';
+import { variations } from '../helpers/prowlarr-outcome';
 
 const prismaMock = createPrismaMock();
 const configMock = vi.hoisted(() => ({
@@ -58,7 +59,7 @@ describe('processSearchIndexers', () => {
       }
       return null;
     });
-    prowlarrMock.searchWithVariations.mockResolvedValue([]);
+    prowlarrMock.searchWithVariations.mockResolvedValue(variations([]));
     prismaMock.request.update.mockResolvedValue({});
 
     const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
@@ -87,19 +88,21 @@ describe('processSearchIndexers', () => {
       return null;
     });
 
-    prowlarrMock.searchWithVariations.mockResolvedValue([
-      {
-        indexer: 'Indexer',
-        indexerId: 1,
-        title: 'Book - Author',
-        size: 50 * 1024 * 1024,
-        seeders: 10,
-        publishDate: new Date(),
-        downloadUrl: 'magnet:?xt=urn:btih:abc',
-        guid: 'guid-1',
-        format: 'M4B',
-      },
-    ]);
+    prowlarrMock.searchWithVariations.mockResolvedValue(
+      variations([
+        {
+          indexer: 'Indexer',
+          indexerId: 1,
+          title: 'Book - Author',
+          size: 50 * 1024 * 1024,
+          seeders: 10,
+          publishDate: new Date(),
+          downloadUrl: 'magnet:?xt=urn:btih:abc',
+          guid: 'guid-1',
+          format: 'M4B',
+        },
+      ])
+    );
 
     prismaMock.request.update.mockResolvedValue({});
 
@@ -147,7 +150,7 @@ describe('processSearchIndexers', () => {
       return null;
     });
 
-    prowlarrMock.searchWithVariations.mockResolvedValue([
+    prowlarrMock.searchWithVariations.mockResolvedValue(variations([
       {
         indexer: 'Indexer',
         indexerId: 1,
@@ -170,7 +173,7 @@ describe('processSearchIndexers', () => {
         guid: 'guid-good',
         format: 'M4B',
       },
-    ]);
+    ]));
 
     // Blocklist contains the bad release with lowercased key — must match case-insensitively.
     prismaMock.blockedRelease.findMany.mockResolvedValue([
@@ -203,7 +206,7 @@ describe('processSearchIndexers', () => {
       return null;
     });
 
-    prowlarrMock.searchWithVariations.mockResolvedValue([
+    prowlarrMock.searchWithVariations.mockResolvedValue(variations([
       {
         indexer: 'Indexer',
         indexerId: 1,
@@ -228,7 +231,7 @@ describe('processSearchIndexers', () => {
         infoHash: 'def456',
         format: 'M4B',
       },
-    ]);
+    ]));
 
     prismaMock.blockedRelease.findMany.mockResolvedValue([
       { id: 'b2', releaseKey: 'unrelated key', releaseHash: 'abc123' },
@@ -259,7 +262,7 @@ describe('processSearchIndexers', () => {
       return null;
     });
 
-    prowlarrMock.searchWithVariations.mockResolvedValue([
+    prowlarrMock.searchWithVariations.mockResolvedValue(variations([
       {
         indexer: 'Indexer',
         indexerId: 1,
@@ -282,7 +285,7 @@ describe('processSearchIndexers', () => {
         guid: 'g2',
         format: 'M4B',
       },
-    ]);
+    ]));
 
     prismaMock.blockedRelease.findMany.mockResolvedValue([
       { id: 'b1', releaseKey: 'bad release one', releaseHash: null },
@@ -359,7 +362,7 @@ describe('processSearchIndexers', () => {
       }
       return null;
     });
-    prowlarrMock.searchWithVariations.mockResolvedValue([]);
+    prowlarrMock.searchWithVariations.mockResolvedValue(variations([]));
     prismaMock.request.update.mockResolvedValue({});
 
     const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
@@ -395,7 +398,7 @@ describe('processSearchIndexers', () => {
 
     // First group returns a single candidate that is blocklisted; second group errors.
     prowlarrMock.searchWithVariations
-      .mockResolvedValueOnce([
+      .mockResolvedValueOnce(variations([
         {
           indexer: 'Indexer One',
           indexerId: 1,
@@ -407,7 +410,7 @@ describe('processSearchIndexers', () => {
           guid: 'g1',
           format: 'M4B',
         },
-      ])
+      ]))
       .mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:9696'));
 
     prismaMock.blockedRelease.findMany.mockResolvedValue([
@@ -445,7 +448,7 @@ describe('processSearchIndexers', () => {
 
     prowlarrMock.searchWithVariations
       .mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:9696'))
-      .mockResolvedValueOnce([
+      .mockResolvedValueOnce(variations([
         {
           indexer: 'Indexer Two',
           indexerId: 2,
@@ -457,7 +460,7 @@ describe('processSearchIndexers', () => {
           guid: 'guid-partial',
           format: 'M4B',
         },
-      ]);
+      ]));
 
     prismaMock.request.update.mockResolvedValue({});
 
@@ -473,6 +476,11 @@ describe('processSearchIndexers', () => {
       'req-partial-failure',
       expect.objectContaining({ id: 'a-partial' }),
       expect.objectContaining({ title: 'Book - Author' })
+    );
+    // FIX-4: a search that had to give up a whole group still succeeds, but the
+    // message says so — admins must not read it as a clean, complete search.
+    expect(result.message).toBe(
+      'Found 1 quality matches, selected best torrent (degraded: 1/2 groups errored)'
     );
     // Success clears the stale error state left by the errored group / earlier passes.
     expect(prismaMock.request.update).toHaveBeenLastCalledWith(
@@ -576,6 +584,43 @@ describe('processSearchIndexers', () => {
     expect(jobQueueMock.addDownloadJob).not.toHaveBeenCalled();
   });
 
+  it('reports a degraded zero-result search as degraded, not as clean zero-hits', async () => {
+    // FIX-4: every group answered, but one query variation inside a group
+    // failed. Zero results is NOT then evidence that nothing exists.
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10, categories: [3030] }]);
+      }
+      return null;
+    });
+    prowlarrMock.searchWithVariations.mockResolvedValue(
+      variations([], { totalQueries: 3, erroredQueries: 1, queryErrors: ['timeout of 60000ms exceeded'] })
+    );
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+    const result = await processSearchIndexers({
+      requestId: 'req-degraded-zero',
+      audiobook: { id: 'a-degraded-zero', title: 'Book', author: 'Author' },
+      jobId: 'job-degraded-zero',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe(
+      'Prowlarr search degraded (1/3 query variations failed): timeout of 60000ms exceeded. Will retry automatically.'
+    );
+    expect(result.message).not.toBe('No torrents/nzbs found, queued for re-search');
+    expect(prismaMock.request.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: 'awaiting_search',
+          errorMessage:
+            'Prowlarr search degraded (1/3 query variations failed): timeout of 60000ms exceeded. Will retry automatically.',
+        }),
+      })
+    );
+  });
+
   it('keeps a transient escaped failure retryable instead of marking it failed', async () => {
     // FIX-3. The 2026-11-27 incident: seven long-stale requests were each killed
     // by one 'timeout of 60000ms exceeded'. `failed` is terminal — nothing ever
@@ -674,4 +719,56 @@ describe('processSearchIndexers', () => {
     expect(lastUpdate.data.errorMessage).toBe('Unknown error');
     expect(lastUpdate.data.errorMessage).not.toBe('');
   });
+
+  it('still enqueues the download when the errorMessage-clearing write fails', async () => {
+    // The clearing write is housekeeping. A DB hiccup inside it must not throw,
+    // escalate to the outer catch, and take a good selected release down.
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10, categories: [3030] }]);
+      }
+      if (key === 'indexer_flag_config') return JSON.stringify([]);
+      return null;
+    });
+    prowlarrMock.searchWithVariations.mockResolvedValue(
+      variations([
+        {
+          indexer: 'Indexer',
+          indexerId: 1,
+          title: 'Book - Author',
+          size: 50 * 1024 * 1024,
+          seeders: 10,
+          publishDate: new Date(),
+          downloadUrl: 'magnet:?xt=urn:btih:clear',
+          guid: 'guid-clear',
+          format: 'M4B',
+        },
+      ])
+    );
+    prismaMock.request.update.mockImplementation(
+      async (args: { data?: { errorMessage?: unknown } }) => {
+        if (args?.data && args.data.errorMessage === null) {
+          throw new Error('connect ECONNREFUSED 127.0.0.1:5432');
+        }
+        return {};
+      }
+    );
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+    const result = await processSearchIndexers({
+      requestId: 'req-clear-fails',
+      audiobook: { id: 'a-clear', title: 'Book', author: 'Author' },
+      jobId: 'job-clear',
+    });
+
+    expect(result.success).toBe(true);
+    expect(jobQueueMock.addDownloadJob).toHaveBeenCalledTimes(1);
+    expect(
+      prismaMock.request.update.mock.calls.some(
+        ([args]: [{ data?: { status?: string } }]) => args?.data?.status === 'failed'
+      )
+    ).toBe(false);
+  });
 });
+
+

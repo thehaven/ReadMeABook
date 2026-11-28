@@ -9,7 +9,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, AuthenticatedRequest } from '@/lib/middleware/auth';
 import { getProwlarrService } from '@/lib/integrations/prowlarr.service';
 import { rankTorrents } from '@/lib/utils/ranking-algorithm';
-import { groupIndexersByCategories, getGroupDescription } from '@/lib/utils/indexer-grouping';
+import {
+  describeSearchDegradation,
+  describeSearchFailure,
+  runGroupedSearch,
+} from '@/lib/services/grouped-search.service';
+import { describeError, joinErrorDetail } from '@/lib/utils/error-message';
+import { type IndexerConfig } from '@/lib/utils/indexer-grouping';
 import { getLanguageForRegion } from '@/lib/constants/language-config';
 import type { AudibleRegion } from '@/lib/types/audible';
 import { z } from 'zod';
@@ -52,7 +58,7 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const indexersConfig = JSON.parse(indexersConfigStr);
+      const indexersConfig: IndexerConfig[] = JSON.parse(indexersConfigStr);
 
       if (indexersConfig.length === 0) {
         return NextResponse.json(
@@ -63,60 +69,41 @@ export async function POST(request: NextRequest) {
 
       // Build indexer priorities map (indexerId -> priority 1-25, default 10)
       const indexerPriorities = new Map<number, number>(
-        indexersConfig.map((indexer: any) => [indexer.id, indexer.priority ?? 10])
+        indexersConfig.map((indexer) => [indexer.id, indexer.priority ?? 10])
       );
 
       // Get flag configurations
       const flagConfigStr = await configService.get('indexer_flag_config');
       const flagConfigs = flagConfigStr ? JSON.parse(flagConfigStr) : [];
 
-      // Group indexers by their category configuration
-      // This minimizes API calls while ensuring each indexer only searches its configured categories
-      const { groups, skippedIndexers } = groupIndexersByCategories(indexersConfig);
-
-      if (skippedIndexers.length > 0) {
-        const skippedNames = skippedIndexers.map(idx => idx.name).join(', ');
-        logger.info(`Skipping ${skippedIndexers.length} indexer(s) with no audiobook categories: ${skippedNames}`);
-      }
-
-      logger.info(`Searching ${indexersConfig.length - skippedIndexers.length} enabled indexers in ${groups.length} group${groups.length > 1 ? 's' : ''}`, { searchQuery: title });
-
-      // Log each group for transparency
-      groups.forEach((group, index) => {
-        logger.debug(`Group ${index + 1}: ${getGroupDescription(group)}`);
+      // Search every indexer group and combine results.
+      // Grouping, per-group tolerance and failure classification all live in
+      // runGroupedSearch (shared with the background search-indexers processor)
+      // so an unreachable Prowlarr can never be reported to an admin as a
+      // genuine zero-hit search from one caller but not the other.
+      const prowlarr = await getProwlarrService();
+      const searchOutcome = await runGroupedSearch(prowlarr, title, author, indexersConfig, {
+        maxResults: 100, // Limit per group
+        logContext: { searchQuery: title },
       });
 
-      // Search Prowlarr for each group and combine results
-      const prowlarr = await getProwlarrService();
-      const allResults = [];
+      // null when every group and every query variation answered: only then may
+      // this route claim "No torrents/nzbs found".
+      const searchFailure = describeSearchFailure(searchOutcome);
+      const degradation = describeSearchDegradation(searchOutcome);
 
-      for (let i = 0; i < groups.length; i++) {
-        const group = groups[i];
-        logger.debug(`Searching group ${i + 1}/${groups.length}: ${getGroupDescription(group)}`);
-
-        try {
-          const groupResults = await prowlarr.searchWithVariations(title, author, {
-            categories: group.categories,
-            indexerIds: group.indexerIds,
-            maxResults: 100, // Limit per group
-          });
-
-          logger.debug(`Group ${i + 1} returned ${groupResults.length} results`);
-          allResults.push(...groupResults);
-        } catch (error) {
-          logger.error(`Group ${i + 1} search failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
-          // Continue with other groups even if one fails
-        }
-      }
-
-      const results = allResults;
-      logger.info(`Found ${results.length} total results from ${groups.length} group${groups.length > 1 ? 's' : ''}`);
+      const results = searchOutcome.results;
+      logger.info(
+        `Found ${results.length} total results from ${searchOutcome.totalGroups} group${searchOutcome.totalGroups > 1 ? 's' : ''}` +
+          (searchOutcome.erroredGroups > 0 ? ` (${searchOutcome.erroredGroups} errored)` : ''),
+        { searchQuery: title }
+      );
 
       if (results.length === 0) {
         return NextResponse.json({
           success: true,
           results: [],
-          message: 'No torrents/nzbs found',
+          message: searchFailure ?? 'No torrents/nzbs found',
         });
       }
 
@@ -206,12 +193,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({
         success: true,
         results: resultsWithRank,
-        message: rankedResults.length > 0
-          ? `Found ${rankedResults.length} results`
-          : 'No results found',
+        message:
+          rankedResults.length > 0
+            ? `Found ${rankedResults.length} results${degradation ?? ''}`
+            : `No results found${degradation ?? ''}`,
       });
     } catch (error) {
-      logger.error('Failed to search for torrents', { error: error instanceof Error ? error.message : String(error) });
+      logger.error('Failed to search for torrents', { error: describeError(error) });
 
       if (error instanceof z.ZodError) {
         return NextResponse.json(
@@ -226,7 +214,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           error: 'SearchError',
-          message: error instanceof Error ? error.message : 'Failed to search for torrents',
+          message: joinErrorDetail('Failed to search for torrents', describeError(error)),
         },
         { status: 500 }
       );

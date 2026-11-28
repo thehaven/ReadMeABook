@@ -8,6 +8,7 @@ import { RMAB_USER_AGENT } from '../utils/user-agent';
 import { XMLParser } from 'fast-xml-parser';
 import { DOWNLOAD_CLIENT_TIMEOUT } from '../constants/download-timeouts';
 import { TorrentResult } from '../utils/ranking-algorithm';
+import { describeError, joinErrorDetail } from '../utils/error-message';
 import { RMABLogger } from '../utils/logger';
 
 // Module-level logger
@@ -77,13 +78,29 @@ interface ProwlarrSearchResult {
 const PROWLARR_TIMEOUT = 120000; // 2 minutes (120s) timeout for Prowlarr API queries
 
 /**
- * Extracts a human-readable message from an unknown throw reason.
- * Empty Error messages (and non-Error throws) fall back to 'Unknown error' so a
- * persisted request message can never be blank — a blank message is
- * indistinguishable from "nothing happened".
+ * Outcome of a multi-variation search.
+ *
+ * Returned instead of a bare array so callers can tell three cases apart
+ * without re-reading the logs:
+ *   - `erroredQueries === 0` and results: a normal search.
+ *   - `erroredQueries > 0` and results: DEGRADED — some variations failed but
+ *     the search answered.
+ *   - `erroredQueries > 0` and no results: still DEGRADED, and critically NOT
+ *     the same thing as "the indexers had nothing" (`erroredQueries === 0`,
+ *     no results). Only the latter may be reported as a clean zero-hit search.
+ *
+ * When *every* variation fails there is no result set to describe at all, so
+ * `searchWithVariations` throws instead of returning (see below).
  */
-function describeError(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : 'Unknown error';
+export interface VariationSearchOutcome {
+  /** Deduplicated results from the variations that answered. */
+  results: TorrentResult[];
+  /** Query variations attempted. */
+  totalQueries: number;
+  /** Query variations that threw (`=== queryErrors.length`; 0 means all answered). */
+  erroredQueries: number;
+  /** Normalised reason per failed variation, in query order (first entry = first failure). */
+  queryErrors: string[];
 }
 
 export class ProwlarrService {
@@ -217,21 +234,26 @@ export class ProwlarrService {
       return filtered;
     } catch (error) {
       logger.error('Search failed', { error: error instanceof Error ? error.message : String(error) });
-      throw new Error(
-        `Failed to search Prowlarr: ${error instanceof Error ? error.message : 'Unknown error'}`
-      );
+      // joinErrorDetail keeps this from ever ending in a dangling ': ' when the
+      // wrapped error carries no message.
+      throw new Error(joinErrorDetail('Failed to search Prowlarr', describeError(error)));
     }
   }
 
   /**
    * Search with multiple query variations to increase coverage
    * Fires 2 queries per call: "title author" and "title", then deduplicates by guid
+   *
+   * Returns a {@link VariationSearchOutcome} rather than a bare result array so
+   * callers can distinguish a degraded search (some variations failed) from a
+   * clean zero-hit search. Throws only when EVERY variation fails, i.e. when
+   * there is no answer at all to report.
    */
   async searchWithVariations(
     title: string,
     author: string,
     filters?: SearchFilters
-  ): Promise<TorrentResult[]> {
+  ): Promise<VariationSearchOutcome> {
     const queries = [
       `${title} ${author}`,
       title,
@@ -261,27 +283,28 @@ export class ProwlarrService {
       })
     );
 
-    settledResults.forEach((result, index) => {
-      if (result.status === 'rejected') {
-        logger.error(`Query "${queries[index]}" failed: ${describeError(result.reason)}`);
-      }
-    });
+    const queryErrors = settledResults
+      .map((result, index) => {
+        if (result.status === 'rejected') {
+          const reason = describeError(result.reason);
+          logger.error(`Query "${queries[index]}" failed: ${reason}`);
+          return reason;
+        }
+        return null;
+      })
+      .filter((reason): reason is string => reason !== null);
 
-    const failedQueries = settledResults.filter((result) => result.status === 'rejected');
-
-    if (failedQueries.length === queries.length) {
+    if (queryErrors.length === queries.length) {
       // Nothing could be asked of the indexer backend — surface it as a failure.
       throw new Error(
-        `All ${queries.length} search queries failed: ${describeError(
-          (failedQueries[0] as PromiseRejectedResult).reason
-        )}`
+        joinErrorDetail(`All ${queries.length} search queries failed`, queryErrors[0])
       );
     }
 
-    if (failedQueries.length > 0) {
+    if (queryErrors.length > 0) {
       logger.warn(
-        `${failedQueries.length}/${queries.length} search query variation(s) failed; ` +
-          `returning results from the ${queries.length - failedQueries.length} that succeeded`
+        `${queryErrors.length}/${queries.length} search query variation(s) failed; ` +
+          `returning results from the ${queries.length - queryErrors.length} that succeeded`
       );
     }
 
@@ -292,7 +315,12 @@ export class ProwlarrService {
     const deduplicated = this.deduplicateResults(allResults);
     logger.info(`Multi-query search: ${allResults.length} total → ${deduplicated.length} after dedup (${allResults.length - deduplicated.length} duplicates removed)`);
 
-    return deduplicated;
+    return {
+      results: deduplicated,
+      totalQueries: queries.length,
+      erroredQueries: queryErrors.length,
+      queryErrors,
+    };
   }
 
   /**
