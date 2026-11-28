@@ -6,7 +6,7 @@
 import axios, { AxiosInstance } from 'axios';
 import { RMAB_USER_AGENT } from '../utils/user-agent';
 import { XMLParser } from 'fast-xml-parser';
-import { DOWNLOAD_CLIENT_TIMEOUT } from '../constants/download-timeouts';
+import { DOWNLOAD_CLIENT_TIMEOUT, PROWLARR_SEARCH_TIMEOUT } from '../constants/download-timeouts';
 import { TorrentResult } from '../utils/ranking-algorithm';
 import { describeError, joinErrorDetail } from '../utils/error-message';
 import { RMABLogger } from '../utils/logger';
@@ -75,8 +75,6 @@ interface ProwlarrSearchResult {
   [key: string]: unknown;  // Allow any additional fields from Prowlarr API
 }
 
-const PROWLARR_TIMEOUT = 120000; // 2 minutes (120s) timeout for Prowlarr API queries
-
 /**
  * Outcome of a multi-variation search.
  *
@@ -119,7 +117,7 @@ export class ProwlarrService {
         'User-Agent': RMAB_USER_AGENT,
         'X-Api-Key': this.apiKey,
       },
-      timeout: PROWLARR_TIMEOUT,
+      timeout: PROWLARR_SEARCH_TIMEOUT,
       paramsSerializer: {
         serialize: (params) => {
           // Custom serializer to handle arrays correctly for Prowlarr API

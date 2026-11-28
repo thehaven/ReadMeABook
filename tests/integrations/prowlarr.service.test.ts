@@ -5,6 +5,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProwlarrService } from '@/lib/integrations/prowlarr.service';
+import { PROWLARR_SEARCH_TIMEOUT } from '@/lib/constants/download-timeouts';
 
 const clientMock = vi.hoisted(() => ({
   get: vi.fn(),
@@ -55,6 +56,15 @@ describe('ProwlarrService', () => {
     downloadClientManagerMock.getClientForProtocol.mockReset();
     downloadClientManagerMock.getAllClients.mockReset();
     downloadClientManagerMock.hasClientForProtocol.mockReset();
+  });
+
+  it('uses the tuned search timeout for Prowlarr API queries', () => {
+    new ProwlarrService('http://prowlarr', 'key');
+
+    expect(axiosMock.create).toHaveBeenCalledWith(
+      expect.objectContaining({ timeout: PROWLARR_SEARCH_TIMEOUT }),
+    );
+    expect(PROWLARR_SEARCH_TIMEOUT).toBe(180_000);
   });
 
   it('filters results for SABnzbd (usenet)', async () => {

@@ -20,3 +20,13 @@ export const DOWNLOAD_CLIENT_TIMEOUT = 60000;
  * budget while leaving local RPC calls on the shorter timeout.
  */
 export const PROWLARR_DOWNLOAD_TIMEOUT = 180000;
+
+/**
+ * Timeout for Prowlarr API search queries (ms).
+ *
+ * Evidence: a 20-minute post-deploy window at 120s produced 262 query
+ * timeouts and 72 search failures with zero ECONNREFUSED. The 180s ceiling
+ * matches upstream's tuned search budget without changing ranking or match
+ * accuracy thresholds.
+ */
+export const PROWLARR_SEARCH_TIMEOUT = 180000;
