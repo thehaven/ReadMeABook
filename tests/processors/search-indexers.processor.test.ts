@@ -621,6 +621,56 @@ describe('processSearchIndexers', () => {
     );
   });
 
+  it('keeps the separator in a degraded no-quality-match message', async () => {
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10, categories: [3030] }]);
+      }
+      if (key === 'indexer_flag_config') return JSON.stringify([]);
+      return null;
+    });
+    prowlarrMock.searchWithVariations.mockResolvedValue(
+      variations(
+        [
+          {
+            indexer: 'Indexer',
+            indexerId: 1,
+            title: 'Unrelated release',
+            size: 50 * 1024 * 1024,
+            seeders: 0,
+            publishDate: new Date(),
+            downloadUrl: 'magnet:?xt=urn:btih:unrelated',
+            guid: 'guid-unrelated',
+            format: 'OTHER',
+          },
+        ],
+        { totalQueries: 3, erroredQueries: 1, queryErrors: ['timeout of 60000ms exceeded'] }
+      )
+    );
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+    const result = await processSearchIndexers({
+      requestId: 'req-degraded-no-quality',
+      audiobook: { id: 'a-degraded-no-quality', title: 'Book', author: 'Author' },
+      jobId: 'job-degraded-no-quality',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe(
+      'No quality matches found (degraded: 1/3 query variations failed), queued for re-search'
+    );
+    expect(result.message).not.toContain('found(degraded:');
+    expect(prismaMock.request.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: 'awaiting_search',
+          errorMessage: 'No quality matches found (degraded: 1/3 query variations failed). Will retry automatically.',
+        }),
+      })
+    );
+  });
+
   it('keeps a transient escaped failure retryable instead of marking it failed', async () => {
     // FIX-3. The 2026-11-27 incident: seven long-stale requests were each killed
     // by one 'timeout of 60000ms exceeded'. `failed` is terminal — nothing ever

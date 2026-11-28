@@ -228,7 +228,7 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
       // No quality results found - queue for re-search instead of failing
       logger.warn(`No quality matches found for request ${requestId} (all below 50/100), marking as awaiting_search`);
 
-      const noQualityMessage = `No quality matches found${degradation ? degradation.trimStart() : ''}. Will retry automatically.`;
+      const noQualityMessage = `No quality matches found${degradation ?? ''}. Will retry automatically.`;
 
       await prisma.request.update({
         where: { id: requestId },
