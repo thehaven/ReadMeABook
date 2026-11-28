@@ -7,7 +7,7 @@ import axios, { AxiosInstance } from 'axios';
 import { RMAB_USER_AGENT } from '../utils/user-agent';
 import https from 'https';
 import path from 'path';
-import { DOWNLOAD_CLIENT_TIMEOUT } from '../constants/download-timeouts';
+import { DOWNLOAD_CLIENT_TIMEOUT, PROWLARR_DOWNLOAD_TIMEOUT } from '../constants/download-timeouts';
 import { parseTorrent } from '../utils/parse-torrent-helper';
 import FormData from 'form-data';
 import { RMABLogger } from '../utils/logger';
@@ -369,12 +369,17 @@ export class QBittorrentService implements IDownloadClient {
     // Make initial request with maxRedirects: 0 to intercept redirects
     // Some Prowlarr indexers return HTTP URLs that redirect to magnet: links
     let torrentResponse;
+    const initialFetchStartedAt = Date.now();
     try {
       torrentResponse = await axios.get(torrentUrl, {
         responseType: 'arraybuffer',
         maxRedirects: 0,
         validateStatus: (status) => status >= 200 && status < 300, // Only 2xx is success
-        timeout: DOWNLOAD_CLIENT_TIMEOUT,
+        timeout: PROWLARR_DOWNLOAD_TIMEOUT,
+      });
+      logger.info('External torrent fetch completed', {
+        leg: 'initial',
+        elapsedMs: Date.now() - initialFetchStartedAt,
       });
 
       logger.info(` Got 2xx response, size=${torrentResponse.data.length} bytes`);
@@ -393,7 +398,11 @@ export class QBittorrentService implements IDownloadClient {
     } catch (error) {
       if (!axios.isAxiosError(error) || !error.response) {
         // Not an axios error or no response - re-throw
-        logger.error('Request failed', { error: error instanceof Error ? error.message : String(error) });
+        logger.error('Request failed', {
+          error: error instanceof Error ? error.message : String(error),
+          leg: 'initial',
+          elapsedMs: Date.now() - initialFetchStartedAt,
+        });
         throw error;
       }
 
@@ -413,15 +422,24 @@ export class QBittorrentService implements IDownloadClient {
         // Regular HTTP redirect - follow it manually
         if (location && (location.startsWith('http://') || location.startsWith('https://'))) {
           logger.info(` Following HTTP redirect...`);
+          const redirectFetchStartedAt = Date.now();
           try {
             torrentResponse = await axios.get(location, {
               responseType: 'arraybuffer',
-              timeout: DOWNLOAD_CLIENT_TIMEOUT,
+              timeout: PROWLARR_DOWNLOAD_TIMEOUT,
               maxRedirects: 5,
+            });
+            logger.info('External torrent fetch completed', {
+              leg: 'redirect',
+              elapsedMs: Date.now() - redirectFetchStartedAt,
             });
             logger.info(` After following redirect: size=${torrentResponse.data.length} bytes`);
           } catch (redirectError) {
-            logger.error('Failed to follow redirect', { error: redirectError instanceof Error ? redirectError.message : String(redirectError) });
+            logger.error('Failed to follow redirect', {
+              error: redirectError instanceof Error ? redirectError.message : String(redirectError),
+              leg: 'redirect',
+              elapsedMs: Date.now() - redirectFetchStartedAt,
+            });
             throw new Error('Failed to download torrent file after redirect');
           }
         } else {

@@ -5,6 +5,11 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TransmissionService } from '@/lib/integrations/transmission.service';
+import { DOWNLOAD_CLIENT_TIMEOUT, PROWLARR_DOWNLOAD_TIMEOUT } from '@/lib/constants/download-timeouts';
+
+type TorrentFileAdder = {
+  addTorrentFile: (url: string, category: string) => Promise<unknown>;
+};
 
 const clientMock = vi.hoisted(() => ({
   get: vi.fn(),
@@ -293,6 +298,40 @@ describe('TransmissionService', () => {
 
       const hash = await service.addDownload('http://example.com/file.torrent');
       expect(hash).toBe('abcdef0123456789abcdef0123456789abcdef01');
+    });
+
+    it('uses the external timeout for torrent fetches and keeps the LAN timeout for RPC', async () => {
+      const service = new TransmissionService('http://transmission', 'user', 'pass');
+
+      expect(axiosMock.create.mock.calls[0][0].timeout).toBe(DOWNLOAD_CLIENT_TIMEOUT);
+
+      axiosMock.get.mockRejectedValueOnce(new Error('fetch failed'));
+
+      await expect(
+        (service as unknown as TorrentFileAdder).addTorrentFile('http://example.com/file.torrent', 'readmeabook')
+      ).rejects.toThrow('fetch failed');
+
+      expect(axiosMock.get.mock.calls[0][1].timeout).toBe(PROWLARR_DOWNLOAD_TIMEOUT);
+    });
+
+    it('uses the external timeout for redirected torrent fetches', async () => {
+      const service = new TransmissionService('http://transmission', 'user', 'pass');
+
+      axiosMock.get
+        .mockRejectedValueOnce({
+          isAxiosError: true,
+          response: {
+            status: 302,
+            headers: { location: 'http://example.com/redirected.torrent' },
+          },
+        })
+        .mockRejectedValueOnce(new Error('redirect failed'));
+
+      await expect(
+        (service as unknown as TorrentFileAdder).addTorrentFile('http://example.com/file.torrent', 'readmeabook')
+      ).rejects.toThrow('Failed to download torrent file after redirect');
+
+      expect(axiosMock.get.mock.calls[1][1].timeout).toBe(PROWLARR_DOWNLOAD_TIMEOUT);
     });
 
     it('throws on invalid .torrent file', async () => {

@@ -7,7 +7,7 @@ import axios, { AxiosInstance } from 'axios';
 import { RMAB_USER_AGENT } from '../utils/user-agent';
 import https from 'https';
 import path from 'path';
-import { DOWNLOAD_CLIENT_TIMEOUT } from '../constants/download-timeouts';
+import { DOWNLOAD_CLIENT_TIMEOUT, PROWLARR_DOWNLOAD_TIMEOUT } from '../constants/download-timeouts';
 import { parseTorrent } from '../utils/parse-torrent-helper';
 import { RMABLogger } from '../utils/logger';
 import { PathMapper, PathMappingConfig } from '../utils/path-mapper';
@@ -269,13 +269,18 @@ export class TransmissionService implements IDownloadClient {
     logger.info(`Downloading .torrent file from: ${torrentUrl}`);
 
     let torrentResponse;
+    const initialFetchStartedAt = Date.now();
     try {
       torrentResponse = await axios.get(torrentUrl, {
         responseType: 'arraybuffer',
         maxRedirects: 0,
         validateStatus: (status) => status >= 200 && status < 300,
-        timeout: DOWNLOAD_CLIENT_TIMEOUT,
+        timeout: PROWLARR_DOWNLOAD_TIMEOUT,
         headers: { 'User-Agent': RMAB_USER_AGENT },
+      });
+      logger.info('External torrent fetch completed', {
+        leg: 'initial',
+        elapsedMs: Date.now() - initialFetchStartedAt,
       });
 
       // Check if response body is a magnet link
@@ -289,6 +294,11 @@ export class TransmissionService implements IDownloadClient {
       }
     } catch (error) {
       if (!axios.isAxiosError(error) || !error.response) {
+        logger.warn('External torrent fetch failed', {
+          leg: 'initial',
+          elapsedMs: Date.now() - initialFetchStartedAt,
+          error: error instanceof Error ? error.message : String(error),
+        });
         throw error;
       }
 
@@ -300,14 +310,24 @@ export class TransmissionService implements IDownloadClient {
           return this.addMagnetLink(location, category, options);
         }
         if (location && (location.startsWith('http://') || location.startsWith('https://'))) {
+          const redirectFetchStartedAt = Date.now();
           try {
             torrentResponse = await axios.get(location, {
               responseType: 'arraybuffer',
-              timeout: DOWNLOAD_CLIENT_TIMEOUT,
+              timeout: PROWLARR_DOWNLOAD_TIMEOUT,
               maxRedirects: 5,
               headers: { 'User-Agent': RMAB_USER_AGENT },
             });
-          } catch {
+            logger.info('External torrent fetch completed', {
+              leg: 'redirect',
+              elapsedMs: Date.now() - redirectFetchStartedAt,
+            });
+          } catch (redirectError) {
+            logger.warn('External torrent fetch failed', {
+              leg: 'redirect',
+              elapsedMs: Date.now() - redirectFetchStartedAt,
+              error: redirectError instanceof Error ? redirectError.message : String(redirectError),
+            });
             throw new Error('Failed to download torrent file after redirect');
           }
         } else {

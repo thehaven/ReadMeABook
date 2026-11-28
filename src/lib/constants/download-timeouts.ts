@@ -3,8 +3,20 @@
  * Documentation: documentation/phase3/download-clients.md
  *
  * Some indexers (e.g. YGGtorrent) enforce a ~30s wait before allowing
- * .torrent file downloads. 60s gives sufficient headroom.
+ * .torrent file downloads. Measured normal fetches complete in ~3s, but
+ * transient upstream spikes exceeded the previous 60s ceiling; external
+ * fetches get a longer budget than LAN control-plane calls.
  */
 
-/** Timeout for download client API calls and .torrent file fetches (ms) */
+/** Timeout for local download client API calls and RSS fetches (ms) */
 export const DOWNLOAD_CLIENT_TIMEOUT = 60000;
+
+/**
+ * Timeout for external Prowlarr .torrent fetches, including manual redirects (ms).
+ *
+ * Evidence: live Prowlarr download URLs from inside readmeabook completed in
+ * 2.99-4.09s across six probes; two separate downloads still hit the old 60s
+ * ceiling during transient indexer latency. 180s matches upstream's tuned
+ * budget while leaving local RPC calls on the shorter timeout.
+ */
+export const PROWLARR_DOWNLOAD_TIMEOUT = 180000;
