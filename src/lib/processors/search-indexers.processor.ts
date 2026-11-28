@@ -8,6 +8,8 @@ import { prisma } from '../db';
 import { getProwlarrService } from '../integrations/prowlarr.service';
 import { getRankingAlgorithm } from '../utils/ranking-algorithm';
 import { groupIndexersByCategories, getGroupDescription, type IndexerConfig } from '../utils/indexer-grouping';
+import { describeError } from '../utils/error-message';
+import { classifySearchFailure } from '../utils/search-error-classification';
 import { RMABLogger } from '../utils/logger';
 import { getLanguageForRegion } from '../constants/language-config';
 import { filterBlockedResults } from '../utils/filter-blocked-results';
@@ -307,13 +309,24 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
     // failed passes (outage messages, "no results" notices) so Request.errorMessage
     // only ever describes the current state. Same convention as
     // scan-plex.processor.ts / find-missing-ebooks.processor.ts.
-    await prisma.request.update({
-      where: { id: requestId },
-      data: {
-        errorMessage: null,
-        updatedAt: new Date(),
-      },
-    });
+    //
+    // Guarded on purpose: this is housekeeping, not part of the download path. A
+    // transient DB hiccup here must not throw and take a good, already-selected
+    // release down with it (review note on FIX-1). Leaving a stale errorMessage is
+    // harmless; losing the download is not.
+    try {
+      await prisma.request.update({
+        where: { id: requestId },
+        data: {
+          errorMessage: null,
+          updatedAt: new Date(),
+        },
+      });
+    } catch (clearError) {
+      logger.warn(
+        `Could not clear stale errorMessage for request ${requestId}: ${describeError(clearError)}`
+      );
+    }
 
     // Trigger download job with best result
     const jobQueue = getJobQueueService();
@@ -336,16 +349,59 @@ export async function processSearchIndexers(payload: SearchIndexersPayload): Pro
       },
     };
   } catch (error) {
-    logger.error(`Error: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    // FIX-3: `failed` is terminal — recover_stuck_requests only revisits
+    // 'searching'/'processing', and the backlog retries only target
+    // 'awaiting_search'. Marking a request failed on ANY escaped exception meant
+    // that on 2026-11-27 seven requests which had been queued for days were each
+    // killed by one 60s timeout: 'timeout of 60000ms exceeded'. A dependency being
+    // unreachable says nothing about whether the request can eventually be
+    // satisfied, so it must leave the request in the retryable state.
+    const failureKind = classifySearchFailure(error);
+    const message = describeError(error);
 
-    await prisma.request.update({
-      where: { id: requestId },
-      data: {
-        status: 'failed',
-        errorMessage: error instanceof Error ? error.message : 'Unknown error during search',
-        updatedAt: new Date(),
-      },
-    });
+    // The status write is guarded so a DB failure here cannot mask the original
+    // error that the queue needs for its own retry accounting.
+    if (failureKind === 'transient') {
+      logger.warn(
+        `Transient search failure (${message}) for request ${requestId}; ` +
+          'leaving it in awaiting_search so the next search pass retries it'
+      );
+
+      try {
+        await prisma.request.update({
+          where: { id: requestId },
+          data: {
+            status: 'awaiting_search',
+            errorMessage: message,
+            lastSearchAt: new Date(),
+            updatedAt: new Date(),
+          },
+        });
+      } catch (updateError) {
+        logger.error(
+          `Could not persist transient failure state for request ${requestId}: ${describeError(updateError)}`
+        );
+      }
+
+      throw error;
+    }
+
+    logger.error(`Error: ${message}`);
+
+    try {
+      await prisma.request.update({
+        where: { id: requestId },
+        data: {
+          status: 'failed',
+          errorMessage: message,
+          updatedAt: new Date(),
+        },
+      });
+    } catch (updateError) {
+      logger.error(
+        `Could not persist failure state for request ${requestId}: ${describeError(updateError)}`
+      );
+    }
 
     throw error;
   }

@@ -575,6 +575,103 @@ describe('processSearchIndexers', () => {
     );
     expect(jobQueueMock.addDownloadJob).not.toHaveBeenCalled();
   });
+
+  it('keeps a transient escaped failure retryable instead of marking it failed', async () => {
+    // FIX-3. The 2026-11-27 incident: seven long-stale requests were each killed
+    // by one 'timeout of 60000ms exceeded'. `failed` is terminal — nothing ever
+    // retries it — so a dependency timeout must leave the request in the
+    // retryable awaiting_search state, with the reason recorded.
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10, categories: [3030] }]);
+      }
+      return null;
+    });
+    prismaMock.request.findUnique.mockRejectedValue(new Error('timeout of 60000ms exceeded'));
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+
+    // The original error still propagates: the queue owns its own retry accounting.
+    await expect(
+      processSearchIndexers({
+        requestId: 'req-transient-escape',
+        audiobook: { id: 'a-transient', title: 'Book', author: 'Author' },
+        jobId: 'job-transient',
+      })
+    ).rejects.toThrow('timeout of 60000ms exceeded');
+
+    expect(prismaMock.request.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { id: 'req-transient-escape' },
+        data: expect.objectContaining({
+          status: 'awaiting_search',
+          errorMessage: 'timeout of 60000ms exceeded',
+        }),
+      })
+    );
+    expect(
+      prismaMock.request.update.mock.calls.some(
+        ([args]: [{ data?: { status?: string } }]) => args?.data?.status === 'failed'
+      )
+    ).toBe(false);
+  });
+
+  it('still marks a terminal escaped failure as failed', async () => {
+    // A condition that will never resolve on its own (bad configuration, a code
+    // bug) must stay terminal, otherwise a permanently broken request sits in the
+    // retry queue forever and the admin never sees it flagged.
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10, categories: [3030] }]);
+      }
+      return null;
+    });
+    prismaMock.request.findUnique.mockRejectedValue(
+      new Error('Cannot read properties of undefined (reading \'categories\')')
+    );
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+
+    await expect(
+      processSearchIndexers({
+        requestId: 'req-terminal-escape',
+        audiobook: { id: 'a-terminal', title: 'Book', author: 'Author' },
+        jobId: 'job-terminal',
+      })
+    ).rejects.toThrow(/Cannot read properties of undefined/);
+
+    expect(prismaMock.request.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { id: 'req-terminal-escape' },
+        data: expect.objectContaining({ status: 'failed' }),
+      })
+    );
+  });
+
+  it('never persists a blank errorMessage for a message-less error', async () => {
+    configMock.get.mockImplementation(async (key: string) => {
+      if (key === 'prowlarr_indexers') {
+        return JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10, categories: [3030] }]);
+      }
+      return null;
+    });
+    prismaMock.request.findUnique.mockRejectedValue(new Error(''));
+    prismaMock.request.update.mockResolvedValue({});
+
+    const { processSearchIndexers } = await import('@/lib/processors/search-indexers.processor');
+
+    await expect(
+      processSearchIndexers({
+        requestId: 'req-blank-message',
+        audiobook: { id: 'a-blank', title: 'Book', author: 'Author' },
+        jobId: 'job-blank',
+      })
+    ).rejects.toThrow();
+
+    const lastUpdate = prismaMock.request.update.mock.calls.at(-1)?.[0] as { data: { errorMessage: string } };
+    expect(lastUpdate.data.errorMessage).toBe('Unknown error');
+    expect(lastUpdate.data.errorMessage).not.toBe('');
+  });
 });
-
-
